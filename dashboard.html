@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ESP Room Controller</title>
+<link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:light;--ink:#172a38;--muted:#5e7080;--blue:#174e7a;--line:#dce4eb;--bg:#edf2f6}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,Arial,sans-serif}
+main{width:min(100%,760px);margin:auto;padding:24px 16px 40px}
+header{margin-bottom:20px}h1{font-size:clamp(1.6rem,6vw,2.1rem);margin:0 0 8px;line-height:1.15}h2{font-size:1.12rem;margin:0 0 14px}
+p{margin:0 0 12px}.connection{color:var(--muted);font-size:.92rem;display:flex;align-items:center;gap:8px}
+.dot{width:10px;height:10px;border-radius:50%;background:#a3aeb7}.dot.online{background:#20774d}.dot.error{background:#b23830}
+section{background:white;border:1px solid var(--line);border-radius:16px;padding:20px;margin-bottom:14px}
+.summary{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.summary>section{min-width:0}.metric{font-size:clamp(2rem,8vw,3rem);font-weight:750;line-height:1.2;font-variant-numeric:tabular-nums}
+#ledValue.on{color:#20774d}#ledValue.off{color:#657482}
+.muted{color:var(--muted);font-size:.88rem;margin-top:8px}
+.buttons{display:flex;gap:10px;flex-wrap:wrap}
+button{border:1px solid transparent;border-radius:10px;padding:12px 16px;font:inherit;font-weight:650;cursor:pointer;background:var(--blue);color:white;min-height:44px}
+button.secondary{color:var(--ink);background:#f1f5f8;border-color:var(--line)}
+button:disabled{opacity:.55;cursor:not-allowed}
+button:focus-visible,input:focus-visible{outline:3px solid #78b9e8;outline-offset:3px}
+.buttons button{flex:1}
+.tablewrap{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:.88rem;white-space:nowrap}th,td{text-align:left;padding:10px 8px;border-bottom:1px solid var(--line)}th{font-size:.76rem;color:var(--muted);text-transform:uppercase;letter-spacing:.03em}td:first-child{font-family:monospace}
+.allowed{color:#20774d;font-weight:650}.denied{color:#a5362b;font-weight:650}
+form{display:flex;gap:8px;flex-wrap:wrap}input{font:inherit;border:1px solid #aebbc5;border-radius:10px;padding:11px;width:100%;flex:1;min-width:180px}
+output{display:block;color:var(--muted);font-size:.88rem;margin-top:10px;overflow-wrap:anywhere;white-space:pre-wrap}
+details summary{cursor:pointer;font-weight:650}details[open] summary{margin-bottom:14px}
+@media(max-width:380px){main{padding:16px 10px}.summary{gap:8px}section{padding:14px}.metric{font-size:1.8rem}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<h1>ESP Room Controller</h1>
+<div class="connection" role="status"><span class="dot" id="dot"></span><span id="connection">Connecting to ESP32...</span></div>
+</header>
+<div class="summary">
+<section><h2>LED state</h2><div class="metric" id="ledValue">--</div><div class="muted">GPIO 2</div></section>
+<section><h2>Touch count</h2><div class="metric" id="touches" aria-live="polite">--</div><div class="muted">Since startup</div></section>
+</div>
+<section>
+<h2>Power control</h2>
+<div class="buttons"><button id="on" type="button" disabled>Power ON</button><button id="off" type="button" class="secondary" disabled>Power OFF</button></div>
+<output id="message" aria-live="polite"></output>
+</section>
+<section>
+<h2>Connected devices</h2>
+<div class="tablewrap"><table><thead><tr><th>MAC address</th><th>IP address</th><th>Access</th></tr></thead><tbody id="clients"><tr><td colspan="3">Loading...</td></tr></tbody></table></div>
+</section>
+<section>
+<details>
+<summary>Register another device</summary>
+<p class="muted">Enter a MAC address shown on that device's 403 page. Only an already-approved device can add another device.</p>
+<form id="registerForm"><input id="mac" type="text" placeholder="aa:bb:cc:dd:ee:ff" aria-label="MAC address" required autocomplete="off" autocapitalize="off" spellcheck="false"><button type="submit">Register</button></form>
+<output id="registerResult" aria-live="polite"></output>
+</details>
+</section>
+<section>
+<details>
+<summary>Latency measurement</summary>
+<p class="muted">Run 10 consecutive GET /api/status requests from the phone. Record the results at 1 m and again at the far end of the room.</p>
+<button type="button" class="secondary" id="benchmark">Measure 10 requests</button>
+<output id="benchmarkResult" aria-live="polite"></output>
+</details>
+</section>
+</main>
+<script>
+'use strict';
+const POLL_MS = 500;
+const $ = id => document.getElementById(id);
+let busy = false, measuring = false, connected = false, pollActive = false;
+let lastClients = 0, revoked = false, timer;
+function setConnected(ok, message) {
+  connected = ok;
+  $('dot').className = 'dot ' + (ok ? 'online' : 'error');
+  $('connection').textContent = message;
+  syncButtons();
+}
+function syncButtons() {
+  $('on').disabled = $('off').disabled = !connected || busy || measuring;
+}
+async function request(path, options = {}) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 2500);
+  try {
+    const resp = await fetch(path, {...options, cache:'no-store', signal:controller.signal});
+    if (resp.status === 403) {
+      revoked = true;
+      window.location.replace('/');
+      throw new Error('Access denied');
+    }
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || 'HTTP ' + resp.status);
+    return data;
+  } finally { clearTimeout(timeout); }
+}
+function renderStatus(data) {
+  $('ledValue').textContent = data.led.toUpperCase();
+  $('ledValue').className = 'metric ' + data.led;
+  $('touches').textContent = data.touches;
+}
+function renderClients(rows) {
+  const tbody = $('clients');
+  tbody.replaceChildren();
+  if (!rows.length) {
+    const tr = tbody.insertRow(), td = tr.insertCell();
+    td.colSpan = 3; td.textContent = 'No stations found';
+    return;
+  }
+  for (const row of rows) {
+    const tr = tbody.insertRow();
+    tr.insertCell().textContent = row.mac;
+    tr.insertCell().textContent = row.ip || 'Pending';
+    const td = tr.insertCell();
+    td.textContent = row.allowed ? 'Allowed' : 'Denied';
+    td.className = row.allowed ? 'allowed' : 'denied';
+  }
+}
+async function poll() {
+  if (revoked) return;
+  if (!busy && !measuring && !pollActive) {
+    pollActive = true;
+    try {
+      renderStatus(await request('/api/status'));
+      setConnected(true, 'Connected to ESP32');
+      if (Date.now() - lastClients >= 1500) {
+        renderClients(await request('/api/clients'));
+        lastClients = Date.now();
+      }
+    } catch (e) {
+      if (!revoked) setConnected(false, 'Connection lost - retrying');
+    } finally { pollActive = false; }
+  }
+  timer = setTimeout(poll, POLL_MS);
+}
+async function power(state) {
+  if (busy || measuring || !connected) return;
+  busy = true; syncButtons(); $('message').textContent = 'Updating...';
+  try {
+    // Let an existing poll finish so an older status cannot overwrite a new command.
+    while (pollActive) await new Promise(resolve => setTimeout(resolve, 20));
+    if (revoked) return;
+    await request('/api/led', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({state})
+    });
+    renderStatus(await request('/api/status'));
+    $('message').textContent = 'Power ' + state.toUpperCase() + ' confirmed.';
+  } catch (e) { $('message').textContent = e.message; }
+  finally { busy = false; syncButtons(); }
+}
+$('on').onclick = () => power('on');
+$('off').onclick = () => power('off');
+$('registerForm').onsubmit = async e => {
+  e.preventDefault();
+  const result = $('registerResult');
+  result.textContent = 'Registering...';
+  try {
+    const data = await request('/api/register', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({mac:$('mac').value.trim()})
+    });
+    result.textContent = 'Registered ' + data.mac + '. The device can now reload.';
+    $('mac').value = ''; lastClients = 0;
+  } catch (err) { result.textContent = err.message; }
+};
+$('benchmark').onclick = async () => {
+  if (measuring || busy) return;
+  measuring = true; syncButtons(); $('benchmark').disabled = true;
+  const output = $('benchmarkResult');
+  try {
+    while (pollActive) await new Promise(resolve => setTimeout(resolve, 20));
+    const samples = [];
+    for (let i=0; i<10; i++) {
+      const start = performance.now();
+      const data = await request('/api/status');
+      samples.push(performance.now()-start);
+      renderStatus(data);
+      output.textContent = 'Completed ' + samples.length + ' / 10';
+    }
+    const mean = samples.reduce((a,b)=>a+b,0)/samples.length;
+    output.textContent = 'Samples (ms): ' + samples.map(x=>x.toFixed(1)).join(', ') +
+      '\nAverage: ' + mean.toFixed(1) + ' ms';
+  } catch (e) { output.textContent = 'Measurement failed: ' + e.message; }
+  finally { measuring=false; syncButtons(); $('benchmark').disabled=false; }
+};
+poll();
+</script>
+</body>
+</html>
