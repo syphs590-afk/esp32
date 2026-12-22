@@ -1,0 +1,3 @@
+# Copy this file as allowlist.txt on your ESP32.
+# Add the actual MAC of each approved phone and the laptop, one per line.
+# Do not include made-up or public MAC addresses.
